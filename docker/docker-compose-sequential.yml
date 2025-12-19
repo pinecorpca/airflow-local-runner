@@ -11,11 +11,11 @@ services:
         max-size: 10m
         max-file: "3"
     volumes:
-      - "${PWD}/dags:/usr/local/airflow/dags"
-      - "${PWD}/plugins:/usr/local/airflow/plugins"
-      - "${PWD}/requirements:/usr/local/airflow/requirements"
+      - "${MWAA_DAGS_PATH:-${PWD}/dags}:/usr/local/airflow/dags"
+      - "${MWAA_PLUGINS_PATH:-${PWD}/plugins}:/usr/local/airflow/plugins"
+      - "${MWAA_REQUIREMENTS_PATH:-${PWD}/requirements}:/usr/local/airflow/requirements"
     ports:
-      - "8080:8080"
+      - "8081:8080"
     command: webserver
     healthcheck:
       test: ["CMD-SHELL", "[ -f /usr/local/airflow/airflow-webserver.pid ]"]

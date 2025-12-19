@@ -2,6 +2,10 @@
 
 AIRFLOW_VERSION=2_10_3
 DOCKER_COMPOSE_PROJECT_NAME=aws-mwaa-local-runner-$AIRFLOW_VERSION
+DAGS_VOLUME_PATH=${MWAA_DAGS_PATH:-$(pwd)/dags}
+PLUGINS_VOLUME_PATH=${MWAA_PLUGINS_PATH:-$(pwd)/plugins}
+REQUIREMENTS_VOLUME_PATH=${MWAA_REQUIREMENTS_PATH:-$(pwd)/requirements}
+STARTUP_VOLUME_PATH=${MWAA_STARTUP_SCRIPT_PATH:-$(pwd)/startup_script}
 
 display_help() {
    # Display Help
@@ -68,7 +72,7 @@ test-requirements)
      echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
      build_image
    fi
-   docker run -v $(pwd)/dags:/usr/local/airflow/dags -v $(pwd)/plugins:/usr/local/airflow/plugins -v $(pwd)/requirements:/usr/local/airflow/requirements -it amazon/mwaa-local:$AIRFLOW_VERSION test-requirements
+   docker run -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" -it amazon/mwaa-local:$AIRFLOW_VERSION test-requirements
    ;;
 test-startup-script)
    BUILT_IMAGE=$(docker images -q amazon/mwaa-local:$AIRFLOW_VERSION)
@@ -78,7 +82,7 @@ test-startup-script)
       echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
       build_image
    fi
-   docker run -v $(pwd)/startup_script:/usr/local/airflow/startup -it amazon/mwaa-local:$AIRFLOW_VERSION test-startup-script
+   docker run -v "$STARTUP_VOLUME_PATH:/usr/local/airflow/startup" -it amazon/mwaa-local:$AIRFLOW_VERSION test-startup-script
    ;;
 package-requirements)
    BUILT_IMAGE=$(docker images -q amazon/mwaa-local:$AIRFLOW_VERSION)
@@ -88,7 +92,7 @@ package-requirements)
      echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
      build_image
    fi
-   docker run -v $(pwd)/dags:/usr/local/airflow/dags -v $(pwd)/plugins:/usr/local/airflow/plugins -v $(pwd)/requirements:/usr/local/airflow/requirements -it amazon/mwaa-local:$AIRFLOW_VERSION package-requirements
+   docker run -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" -it amazon/mwaa-local:$AIRFLOW_VERSION package-requirements
    ;;
 build-image)
    build_image
