@@ -1,63 +1,125 @@
 #!/bin/bash
+set -e
+
+# Run from repo root so PWD is correct for compose volume paths (db-data, etc.)
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+cd "$REPO_ROOT"
 
 AIRFLOW_VERSION=2_10_3
+AIRFLOW_VERSION_DOT=2.10.3
 DOCKER_COMPOSE_PROJECT_NAME=aws-mwaa-local-runner-$AIRFLOW_VERSION
-DAGS_VOLUME_PATH=${MWAA_DAGS_PATH:-$(pwd)/dags}
-PLUGINS_VOLUME_PATH=${MWAA_PLUGINS_PATH:-$(pwd)/plugins}
-REQUIREMENTS_VOLUME_PATH=${MWAA_REQUIREMENTS_PATH:-$(pwd)/requirements}
-STARTUP_VOLUME_PATH=${MWAA_STARTUP_SCRIPT_PATH:-$(pwd)/startup_script}
+OFFICIAL_IMAGE=amazon-mwaa-docker-images/airflow:${AIRFLOW_VERSION_DOT}
+
+# Paths for volume mounts (used by compose and docker run). Caller sets MWAA_*_PATH to point at their repo.
+DAGS_VOLUME_PATH=${MWAA_DAGS_PATH:-$REPO_ROOT/dags}
+PLUGINS_VOLUME_PATH=${MWAA_PLUGINS_PATH:-$REPO_ROOT/plugins}
+REQUIREMENTS_VOLUME_PATH=${MWAA_REQUIREMENTS_PATH:-$REPO_ROOT/requirements}
+STARTUP_VOLUME_PATH=${MWAA_STARTUP_SCRIPT_PATH:-$REPO_ROOT/startup_script}
+
+# Where to find or clone amazon-mwaa-docker-images (optional override)
+MWAA_IMAGES_REPO_PATH=${MWAA_IMAGES_REPO_PATH:-$REPO_ROOT/amazon-mwaa-docker-images}
+MWAA_IMAGES_REPO_URL="https://github.com/aws/amazon-mwaa-docker-images.git"
+
+# Fernet key cache (JSON format for MWAA image)
+FERNET_KEY_CACHE_DIR="${HOME}/.cache/mwaa-local-runner"
+FERNET_KEY_FILE="${FERNET_KEY_CACHE_DIR}/fernet.key.json"
 
 display_help() {
-   # Display Help
    echo "======================================"
    echo "   MWAA Local Runner CLI"
    echo "======================================"
-   echo "Syntax: mwaa-local-runner [command]"
-   echo "Airflow version $AIRFLOW_VERSION"
+   echo "Syntax: mwaa-local-env [command]"
+   echo "Airflow version $AIRFLOW_VERSION_DOT (official MWAA image)"
    echo "---commands---"
    echo "help                   Print CLI help"
-   echo "build-image            Build Image Locally"
-   echo "reset-db               Reset local PostgresDB container."
-   echo "start                  Start Airflow local environment. (LocalExecutor, Using postgres DB)"
-   echo "test-requirements      Install requirements on an ephemeral instance of the container."
-   echo "package-requirements   Download requirements WHL files into plugins folder."
-   echo "test-startup-script    Execute shell script on an ephemeral instance of the container."
-   echo "validate-prereqs       Validate pre-reqs installed (docker, docker compose, python3, pip3)"
+   echo "build-image            Build official MWAA image from amazon-mwaa-docker-images"
+   echo "reset-db               Reset local Postgres DB (official stack)"
+   echo "start                  Start Airflow (official MWAA stack: postgres, SQS, webserver, scheduler, worker)"
+   echo "test-requirements      Install requirements in an ephemeral container (official image)"
+   echo "test-startup-script    Run startup script in an ephemeral container (official image)"
+   echo "package-requirements   Not supported with official image (use test-requirements and pip download in your repo)"
+   echo "validate-prereqs       Validate pre-reqs (docker, docker compose, python3.11+, pip3)"
+   echo
+   echo "Env vars (set by caller to point at DAGs/plugins/requirements/startup):"
+   echo "  MWAA_DAGS_PATH, MWAA_PLUGINS_PATH, MWAA_REQUIREMENTS_PATH, MWAA_STARTUP_SCRIPT_PATH"
+   echo "Optional: MWAA_IMAGES_REPO_PATH (path to existing amazon-mwaa-docker-images clone)"
    echo
 }
 
 validate_prereqs() {
-   docker -v >/dev/null 2>&1
-   if [ $? -ne 0 ]; then
-      echo -e "'docker' is not installed or not runnable without sudo. \xE2\x9D\x8C"
-   else
-      echo -e "Docker is Installed. \xE2\x9C\x94"
-   fi
+   docker -v >/dev/null 2>&1 || { echo -e "'docker' is not installed or not runnable. \xE2\x9D\x8C"; return 1; }
+   echo -e "Docker is Installed. \xE2\x9C\x94"
 
-   docker compose -v >/dev/null 2>&1
-   if [ $? -ne 0 ]; then
-      echo -e "'docker compose' is not installed. \xE2\x9D\x8C"
-   else
-      echo -e "Docker compose is Installed. \xE2\x9C\x94"
-   fi
+   docker compose -v >/dev/null 2>&1 || { echo -e "'docker compose' is not installed. \xE2\x9D\x8C"; return 1; }
+   echo -e "Docker compose is Installed. \xE2\x9C\x94"
 
-   python3 --version >/dev/null 2>&1
-   if [ $? -ne 0 ]; then
+   if ! python3 --version >/dev/null 2>&1; then
       echo -e "Python3 is not installed. \xE2\x9D\x8C"
    else
       echo -e "Python3 is Installed \xE2\x9C\x94"
+      local need_311
+      need_311=$(python3 -c 'import sys; exit(0 if (sys.version_info.major, sys.version_info.minor) >= (3, 11) else 1)' 2>/dev/null || true)
+      if [[ "$need_311" -ne 0 ]]; then
+         echo "  (Python 3.11+ is required for build-image; create_venvs in amazon-mwaa-docker-images needs it)"
+      fi
    fi
 
-   pip3 --version >/dev/null 2>&1
-   if [ $? -ne 0 ]; then
-      echo -e "Pip3 is not installed. \xE2\x9D\x8C"
-   else
-      echo -e "Pip3 is Installed. \xE2\x9C\x94"
-   fi
+   pip3 --version >/dev/null 2>&1 || { echo -e "Pip3 is not installed. \xE2\x9D\x8C"; return 1; }
+   echo -e "Pip3 is Installed \xE2\x9C\x94"
 }
 
+# Generate and cache FERNET_KEY (JSON). Export FERNET_KEY for compose.
+ensure_fernet_key() {
+   mkdir -p "${FERNET_KEY_CACHE_DIR}"
+   if [[ -f "${FERNET_KEY_FILE}" ]]; then
+      export FERNET_KEY
+      FERNET_KEY=$(cat "${FERNET_KEY_FILE}")
+      return
+   fi
+   local raw_key
+   raw_key=$(python3 -c "
+try:
+    from cryptography.fernet import Fernet
+    print(Fernet.generate_key().decode())
+except ImportError:
+    print('', file=__import__('sys').stderr)
+    __import__('sys').exit(1)
+" 2>/dev/null) || {
+      # Fallback: generate key via Docker so host does not need cryptography installed
+      raw_key=$(docker run --rm python:3.11-slim sh -c "pip install -q cryptography && python3 -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"" 2>/dev/null) || {
+         echo "Error: could not generate Fernet key. Install cryptography on the host: pip3 install cryptography" >&2
+         exit 1
+      }
+   }
+   [[ -z "${raw_key:-}" ]] && { echo "Error: Fernet key generation produced empty key" >&2; exit 1; }
+   local json_key
+   json_key="{\"FernetKey\": \"${raw_key}\"}"
+   echo "${json_key}" > "${FERNET_KEY_FILE}"
+   chmod 600 "${FERNET_KEY_FILE}" 2>/dev/null || true
+   export FERNET_KEY="${json_key}"
+}
+
+# Build official image from amazon-mwaa-docker-images
 build_image() {
-   docker build --rm --compress -t amazon/mwaa-local:$AIRFLOW_VERSION ./docker
+   local repo_path="$MWAA_IMAGES_REPO_PATH"
+   if [[ ! -d "${repo_path}/.git" ]]; then
+      echo "Cloning amazon-mwaa-docker-images into ${repo_path}..." >&2
+      mkdir -p "$(dirname "${repo_path}")"
+      git clone "$MWAA_IMAGES_REPO_URL" "$repo_path"
+   fi
+
+   if [[ ! -f "${repo_path}/create_venvs.py" ]]; then
+      echo "Error: ${repo_path} does not look like amazon-mwaa-docker-images (no create_venvs.py)" >&2
+      exit 1
+   fi
+
+   echo "Creating venvs for ${AIRFLOW_VERSION_DOT} (production)..." >&2
+   (cd "$repo_path" && python3 create_venvs.py --target production --version "${AIRFLOW_VERSION_DOT}")
+
+   echo "Building Docker image ${OFFICIAL_IMAGE}..." >&2
+   (cd "${repo_path}/images/airflow/${AIRFLOW_VERSION_DOT}" && ./build.sh docker)
+
+   echo "Build complete. Image: ${OFFICIAL_IMAGE}" >&2
 }
 
 case "$1" in
@@ -65,43 +127,44 @@ validate-prereqs)
    validate_prereqs
    ;;
 test-requirements)
-   BUILT_IMAGE=$(docker images -q amazon/mwaa-local:$AIRFLOW_VERSION)
-   if [[ -n "$BUILT_IMAGE" ]]; then
-     echo "Container amazon/mwaa-local:$AIRFLOW_VERSION exists. Skipping build"
-   else
-     echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
-     build_image
+   if ! docker image inspect "$OFFICIAL_IMAGE" >/dev/null 2>&1; then
+      echo "Image ${OFFICIAL_IMAGE} not found. Run: ./mwaa-local-env build-image" >&2
+      exit 1
    fi
-   docker run -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" -it amazon/mwaa-local:$AIRFLOW_VERSION test-requirements
+   docker run --rm \
+      -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" \
+      -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" \
+      -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" \
+      -v "$STARTUP_VOLUME_PATH:/usr/local/airflow/startup" \
+      -it "$OFFICIAL_IMAGE" test-requirements
    ;;
 test-startup-script)
-   BUILT_IMAGE=$(docker images -q amazon/mwaa-local:$AIRFLOW_VERSION)
-   if [[ -n "$BUILT_IMAGE" ]]; then
-      echo "Container amazon/mwaa-local:$AIRFLOW_VERSION exists. Skipping build"
-   else
-      echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
-      build_image
+   if ! docker image inspect "$OFFICIAL_IMAGE" >/dev/null 2>&1; then
+      echo "Image ${OFFICIAL_IMAGE} not found. Run: ./mwaa-local-env build-image" >&2
+      exit 1
    fi
-   docker run -v "$STARTUP_VOLUME_PATH:/usr/local/airflow/startup" -it amazon/mwaa-local:$AIRFLOW_VERSION test-startup-script
+   docker run --rm \
+      -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" \
+      -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" \
+      -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" \
+      -v "$STARTUP_VOLUME_PATH:/usr/local/airflow/startup" \
+      -it "$OFFICIAL_IMAGE" test-startup-script
    ;;
 package-requirements)
-   BUILT_IMAGE=$(docker images -q amazon/mwaa-local:$AIRFLOW_VERSION)
-   if [[ -n "$BUILT_IMAGE" ]]; then
-     echo "Container amazon/mwaa-local:$AIRFLOW_VERSION exists. Skipping build"
-   else
-     echo "Container amazon/mwaa-local:$AIRFLOW_VERSION not built. Building locally."
-     build_image
-   fi
-   docker run -v "$DAGS_VOLUME_PATH:/usr/local/airflow/dags" -v "$PLUGINS_VOLUME_PATH:/usr/local/airflow/plugins" -v "$REQUIREMENTS_VOLUME_PATH:/usr/local/airflow/requirements" -it amazon/mwaa-local:$AIRFLOW_VERSION package-requirements
+   echo "package-requirements is not supported when using the official MWAA image." >&2
+   echo "Use test-requirements to validate, and pip download / wheels in your own repo if needed." >&2
+   exit 1
    ;;
 build-image)
    build_image
    ;;
 reset-db)
-   docker compose -p $DOCKER_COMPOSE_PROJECT_NAME -f ./docker/docker-compose-resetdb.yml up --abort-on-container-exit
+   ensure_fernet_key
+   docker compose -p "$DOCKER_COMPOSE_PROJECT_NAME" -f ./docker/docker-compose-official-resetdb.yml up --abort-on-container-exit
    ;;
 start)
-   docker compose -p $DOCKER_COMPOSE_PROJECT_NAME -f ./docker/docker-compose-local.yml up
+   ensure_fernet_key
+   docker compose -p "$DOCKER_COMPOSE_PROJECT_NAME" -f ./docker/docker-compose-official.yml up
    ;;
 help)
    display_help
