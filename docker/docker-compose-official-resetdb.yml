@@ -1,0 +1,76 @@
+# Reset DB for official MWAA stack. Uses same env-based volumes as docker-compose-official.yml.
+# FERNET_KEY must be set (mwaa-local-env provides it).
+
+version: "3.8"
+
+x-airflow-common: &airflow-common
+  image: amazon-mwaa-docker-images/airflow:2.10.3
+  init: true
+  env_file:
+    - ./config/.env.localrunner
+  environment:
+    AWS_REGION: "us-west-2"
+    AWS_DEFAULT_REGION: "us-west-2"
+    MWAA__CORE__REQUIREMENTS_PATH: "/usr/local/airflow/requirements/requirements.txt"
+    MWAA__CORE__AUTH_TYPE: "testing"
+    MWAA__CORE__CUSTOM_AIRFLOW_CONFIGS: "{}"
+    MWAA__CORE__FERNET_KEY: ${FERNET_KEY}
+    MWAA__WEBSERVER__SECRET: '{"secret_key": "fake-key-aYDdF6d+Fjznai5yBW63CUAi0IipJqDHlNSWIun6y8o="}'
+    MWAA__DB__CREDENTIALS: '{"username": "airflow", "password": "airflow"}'
+    MWAA__DB__POSTGRES_DB: "airflow"
+    MWAA__DB__POSTGRES_HOST: "postgres"
+    MWAA__DB__POSTGRES_PORT: "5432"
+    MWAA__DB__POSTGRES_SSLMODE: "prefer"
+    MWAA__SQS__CREATE_QUEUE: "True"
+    MWAA__SQS__CUSTOM_ENDPOINT: http://sqs:9324
+    MWAA__SQS__QUEUE_URL: http://sqs:9324/000000000000/celery-queue
+    MWAA__SQS__USE_SSL: "False"
+
+  volumes:
+    - "${MWAA_DAGS_PATH:-${PWD}/dags}:/usr/local/airflow/dags"
+    - "${MWAA_PLUGINS_PATH:-${PWD}/plugins}:/usr/local/airflow/plugins"
+    - "${MWAA_REQUIREMENTS_PATH:-${PWD}/requirements}:/usr/local/airflow/requirements"
+    - "${MWAA_STARTUP_SCRIPT_PATH:-${PWD}/startup_script}:/usr/local/airflow/startup"
+    - "./config/customer_env_vars.json:/tmp/customer_env_vars.json:ro"
+
+  depends_on:
+    postgres:
+      condition: service_healthy
+    sqs:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:13
+    container_name: mwaa-2103-db
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - "${PWD}/db-data:/var/lib/postgresql/data"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    ports:
+      - "5432:5432"
+
+  sqs:
+    image: softwaremill/elasticmq:latest
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -S -O - 127.0.0.1:9324/?Action=ListQueues"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    ports:
+      - "9324:9324"
+      - "9325:9325"
+
+  resetdb:
+    <<: *airflow-common
+    command: resetdb
+    container_name: mwaa-2103-resetdb
+    restart: "no"

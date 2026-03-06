@@ -5,3 +5,8 @@ dags/**/*.pyc
 /logs
 /db-data
 .DS_Store
+/amazon-mwaa-docker-images
+.cursor/
+__pycache__/
+*.pyc
+.cursor
